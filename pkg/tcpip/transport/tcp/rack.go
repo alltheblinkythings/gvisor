@@ -121,8 +121,7 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 			if seqnum.Value(ackSeg.parsedOptions.TSEcr).LessThan(seqnum.Value(retransmitTS)) {
 				return
 			}
-		}
-		if rtt < rc.minRTT {
+		} else if rtt < rc.minRTT {
 			return
 		}
 	}
@@ -512,6 +511,8 @@ func (rc *rackControl) recover(retransmitHead bool) {
 	}
 	if retransmitHead {
 		snd.resendSegment()
+	} else {
+		snd.SetPipe()
 	}
 
 	var dataSent bool

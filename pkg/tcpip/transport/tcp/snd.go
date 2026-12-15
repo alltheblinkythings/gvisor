@@ -141,6 +141,11 @@ type sender struct {
 	// +checklocks:ep.mu
 	firstRetransmittedSegXmitTime tcpip.MonotonicTime
 
+	// rtoTime is the monotonic time of the most recent retransmit timeout.
+	//
+	// +checklocks:ep.mu
+	rtoTime tcpip.MonotonicTime
+
 	// zeroWindowProbing is set if the sender is currently probing
 	// for zero receive window.
 	//
@@ -678,6 +683,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// We'll keep on transmitting (or retransmitting) as we get acks for
 	// the data we transmit.
 	s.Outstanding = 0
+	s.rtoTime = s.ep.stack.Clock().NowMonotonic()
 
 	// Expunge all SACK information as per https://tools.ietf.org/html/rfc6675#section-5.1
 	//
@@ -1246,9 +1252,16 @@ func (s *sender) SetPipe() {
 	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
 		return
 	}
+	rackEnabled := s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
 	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+		if !s1.sequenceNumber.LessThan(s.SndNxt) {
+			break
+		}
+		if rackEnabled && (s1.lost || s1.xmitTime.Before(s.rtoTime)) {
+			continue
+		}
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
 		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
@@ -1263,10 +1276,14 @@ func (s *sender) SetPipe() {
 			// After initializing pipe to zero, the following steps are
 			// taken for each octet 'S1' in the sequence space between
 			// HighACK and HighData that has not been SACKed:
-			if !s1.sequenceNumber.LessThan(s.SndNxt) {
-				break
-			}
 			if s.ep.scoreboard.IsSACKED(sb) {
+				continue
+			}
+
+			if rackEnabled {
+				// UnSACKed segments that are not marked lost and were sent
+				// at or after the last RTO are in flight.
+				pipe++
 				continue
 			}
 
