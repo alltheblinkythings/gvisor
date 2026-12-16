@@ -635,93 +635,189 @@ func TestWindowScaling(t *testing.T) {
 }
 
 func TestWindowScalingDisabled(t *testing.T) {
-	// Send SYN without WS option.
-	tcp := make(header.TCP, header.TCPMinimumSize)
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     1234,
-		AckNum:     0,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
-		WindowSize: 10000,
-	})
-
-	tcb := tcpconntrack.TCB{}
-	tcb.Init(tcp, dataLen(tcp))
-
-	// Receive SYN-ACK without WS option.
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     789,
-		AckNum:     1235,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn | header.TCPFlagAck,
-		WindowSize: 20000,
-	})
-
-	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	tests := []struct {
+		name        string
+		synScale    int
+		synAckScale int
+	}{
+		{name: "neither", synScale: -1, synAckScale: -1},
+		{name: "syn_only", synScale: 3, synAckScale: -1},
+		{name: "syn_ack_only", synScale: -1, synAckScale: 3},
 	}
 
-	// Send data from original with sequence number outside unscaled window.
-	// Window is [1235, 1235 + 20000 = 21235).
-	// Let's send a packet at seq 100000.
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     100000,
-		AckNum:     790,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagAck,
-		WindowSize: 10000,
-	})
-	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	makeHandshakeTCB := func(t *testing.T, synScale, synAckScale int) tcpconntrack.TCB {
+		t.Helper()
+		makeSyn := func(seq, ack uint32, flags header.TCPFlags, window uint16, scale int) header.TCP {
+			if scale < 0 {
+				tcp := make(header.TCP, header.TCPMinimumSize)
+				tcp.Encode(&header.TCPFields{
+					SeqNum:     seq,
+					AckNum:     ack,
+					DataOffset: header.TCPMinimumSize,
+					Flags:      flags,
+					WindowSize: window,
+				})
+				return tcp
+			}
+			opts := make([]byte, 4)
+			_ = header.EncodeWSOption(scale, opts)
+			_ = header.EncodeNOP(opts[3:])
+			tcp := make(header.TCP, header.TCPMinimumSize+len(opts))
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     seq,
+				AckNum:     ack,
+				DataOffset: header.TCPMinimumSize + uint8(len(opts)),
+				Flags:      flags,
+				WindowSize: window,
+			})
+			copy(tcp[header.TCPMinimumSize:], opts)
+			return tcp
+		}
+
+		tcb := tcpconntrack.TCB{}
+		syn := makeSyn(1234, 0, header.TCPFlagSyn, 10000, synScale)
+		tcb.Init(syn, dataLen(syn))
+
+		synAck := makeSyn(789, 1235, header.TCPFlagSyn|header.TCPFlagAck, 20000, synAckScale)
+		if r := tcb.UpdateStateReply(synAck, dataLen(synAck)); r != tcpconntrack.ResultAlive {
+			t.Fatalf("SYN-ACK result: got %v, want %v", r, tcpconntrack.ResultAlive)
+		}
+
+		// Send post-handshake ACKs in both directions so that if window scaling
+		// were wrongly enabled on either side, the windows would expand to
+		// 10000<<3 (80000) or 20000<<3 (160000).
+		tcp := make(header.TCP, header.TCPMinimumSize)
+		tcp.Encode(&header.TCPFields{
+			SeqNum:     1235,
+			AckNum:     790,
+			DataOffset: header.TCPMinimumSize,
+			Flags:      header.TCPFlagAck,
+			WindowSize: 10000,
+		})
+		if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+			t.Fatalf("original ACK result: got %v, want %v", r, tcpconntrack.ResultAlive)
+		}
+
+		tcp.Encode(&header.TCPFields{
+			SeqNum:     790,
+			AckNum:     1235,
+			DataOffset: header.TCPMinimumSize,
+			Flags:      header.TCPFlagAck,
+			WindowSize: 20000,
+		})
+		if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+			t.Fatalf("reply ACK result: got %v, want %v", r, tcpconntrack.ResultAlive)
+		}
+		return tcb
 	}
 
-	// Send FIN from original at seq 100000.
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     100000,
-		AckNum:     790,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagAck | header.TCPFlagFin,
-		WindowSize: 10000,
-	})
-	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Original direction: unscaled window is [1235, 21235).
+			// A FIN at seq 100000 would be inside a scaled window (20000<<3 = 160000)
+			// but must be ignored because window scaling was not negotiated.
+			tcb := makeHandshakeTCB(t, tc.synScale, tc.synAckScale)
+			tcp := make(header.TCP, header.TCPMinimumSize)
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     100000,
+				AckNum:     790,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagFin,
+				WindowSize: 10000,
+			})
+			if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("original out-of-window FIN: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     790,
+				AckNum:     100001,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagFin,
+				WindowSize: 20000,
+			})
+			if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("reply FIN-ACK: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     100001,
+				AckNum:     791,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck,
+				WindowSize: 10000,
+			})
+			if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("final ACK after ignored original FIN: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
 
-	// Receive ACK for FIN (ack 100001).
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     790,
-		AckNum:     100001,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagAck,
-		WindowSize: 10000,
-	})
-	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
-	}
+			// 2. Reply direction: unscaled window is [790, 10790).
+			// A FIN at seq 50000 would be inside a scaled window (10000<<3 = 80000)
+			// but must be ignored because window scaling was not negotiated.
+			tcbReply := makeHandshakeTCB(t, tc.synScale, tc.synAckScale)
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     50000,
+				AckNum:     1235,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagFin,
+				WindowSize: 20000,
+			})
+			if r := tcbReply.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("reply out-of-window FIN: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     1235,
+				AckNum:     50001,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagFin,
+				WindowSize: 10000,
+			})
+			if r := tcbReply.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("original FIN-ACK: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     50001,
+				AckNum:     1236,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck,
+				WindowSize: 20000,
+			})
+			if r := tcbReply.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("final ACK after ignored reply FIN: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
 
-	// Receive FIN from reply.
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     790,
-		AckNum:     100001,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagAck | header.TCPFlagFin,
-		WindowSize: 10000,
-	})
-	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
-	}
-
-	// Send ACK from original.
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     100001,
-		AckNum:     791,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagAck,
-		WindowSize: 10000,
-	})
-	// Should NOT be closed because the FIN was ignored!
-	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+			// 3. In-window boundary: original FIN at seq 21234 (inside [1235, 21235))
+			// is accepted and closes the connection.
+			tcbBoundary := makeHandshakeTCB(t, tc.synScale, tc.synAckScale)
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     21234,
+				AckNum:     790,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagFin,
+				WindowSize: 10000,
+			})
+			if r := tcbBoundary.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("original in-window FIN: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     790,
+				AckNum:     21235,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagFin,
+				WindowSize: 20000,
+			})
+			if r := tcbBoundary.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+				t.Fatalf("reply FIN-ACK for in-window FIN: got %v, want %v", r, tcpconntrack.ResultAlive)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     21235,
+				AckNum:     791,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck,
+				WindowSize: 10000,
+			})
+			if r := tcbBoundary.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultClosedByOriginator {
+				t.Fatalf("final ACK for in-window FIN: got %v, want %v", r, tcpconntrack.ResultClosedByOriginator)
+			}
+		})
 	}
 }
 
