@@ -80,6 +80,9 @@ type segment struct {
 	xmitTime  tcpip.MonotonicTime
 	xmitCount uint32
 
+	// rtoGen is the sender's rtoGen value when this segment was last sent.
+	rtoGen uint64
+
 	// acked indicates if the segment has already been SACKed.
 	acked bool
 
@@ -166,6 +169,7 @@ func (s *segment) clone() *segment {
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize
 	t.pkt = s.pkt.Clone()
+	t.rtoGen = s.rtoGen
 	return t
 }
 

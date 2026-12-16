@@ -400,6 +400,7 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 	tests := []struct {
 		name        string
 		withTS      bool
+		ackOffset   time.Duration
 		wantUpdated bool
 		wantRTT     time.Duration
 		wantMinRTT  time.Duration
@@ -408,14 +409,25 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 		{
 			name:        "timestamped_valid_echo",
 			withTS:      true,
+			ackOffset:   sampleRTT,
 			wantUpdated: true,
 			wantRTT:     sampleRTT,
 			wantMinRTT:  sampleRTT,
 			wantEndSeq:  2,
 		},
 		{
+			name:        "timestamped_negative_rtt",
+			withTS:      true,
+			ackOffset:   -100 * time.Microsecond,
+			wantUpdated: false,
+			wantRTT:     initialMinRTT,
+			wantMinRTT:  initialMinRTT,
+			wantEndSeq:  0,
+		},
+		{
 			name:        "without_timestamps",
 			withTS:      false,
+			ackOffset:   sampleRTT,
 			wantUpdated: false,
 			wantRTT:     initialMinRTT,
 			wantMinRTT:  initialMinRTT,
@@ -433,14 +445,14 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 			ctx.snd.rc.RTT = initialMinRTT
 			ctx.snd.rc.minRTT = initialMinRTT
 
-			clock.Advance(50 * time.Millisecond)
+			clock.Advance(50*time.Millisecond + 500*time.Microsecond)
 			retransmitTime := clock.NowMonotonic()
 			seg := ctx.addSegment(1, retransmitTime)
 			seg.xmitCount = 2
 
-			clock.Advance(sampleRTT)
 			ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
 			defer ack.DecRef()
+			ack.rcvdTime = retransmitTime.Add(tc.ackOffset)
 			if tc.withTS {
 				ack.parsedOptions.TS = true
 				ack.parsedOptions.TSEcr = ctx.snd.ep.tsVal(retransmitTime)
@@ -660,21 +672,19 @@ func TestSetPipeWithRACK(t *testing.T) {
 	//   seg 2: SACKed -> excluded (0).
 	//   seg 3: retransmitted post-RTO (> HighRxt), IsRangeLost -> counted once.
 	//   seg 4: original in-flight post-RTO -> counted once.
-	//   seg 5: pre-RTO unSACKed, not marked lost -> excluded (0).
+	//   seg 5: pre-RTO unSACKed, not marked lost, even with the same xmitTime
+	//     (quantised clock tick) -> excluded (0).
 	//   seg 6..8: SACKed blocks above seg 3 so scoreboard.IsRangeLost(seg 3)
 	//     is true.
-	clock.Advance(10 * time.Millisecond)
-	preRTO := clock.NowMonotonic()
 	clock.Advance(200 * time.Millisecond)
-	postRTO := clock.NowMonotonic()
-	ctx.snd.rtoTime = postRTO
+	now := clock.NowMonotonic()
+	ctx.snd.rtoGen = 1
 	for i := 0; i < 9; i++ {
-		xmitTime := postRTO
-		if i == 5 {
-			xmitTime = preRTO
-		}
-		seg := ctx.addSegment(seqnum.Value(i), xmitTime)
+		seg := ctx.addSegment(seqnum.Value(i), now)
 		seg.flags = header.TCPFlagAck
+		if i != 5 {
+			seg.rtoGen = 1
+		}
 		switch i {
 		case 0:
 			seg.xmitCount = 2

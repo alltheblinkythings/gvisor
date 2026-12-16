@@ -141,10 +141,12 @@ type sender struct {
 	// +checklocks:ep.mu
 	firstRetransmittedSegXmitTime tcpip.MonotonicTime
 
-	// rtoTime is the monotonic time of the most recent retransmit timeout.
+	// rtoGen is incremented on each retransmit timeout to distinguish
+	// segments sent before the most recent RTO from those sent after it,
+	// even when the clock does not advance between transmission and RTO.
 	//
 	// +checklocks:ep.mu
-	rtoTime tcpip.MonotonicTime
+	rtoGen uint64
 
 	// zeroWindowProbing is set if the sender is currently probing
 	// for zero receive window.
@@ -683,7 +685,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// We'll keep on transmitting (or retransmitting) as we get acks for
 	// the data we transmit.
 	s.Outstanding = 0
-	s.rtoTime = s.ep.stack.Clock().NowMonotonic()
+	s.rtoGen++
 
 	// Expunge all SACK information as per https://tools.ietf.org/html/rfc6675#section-5.1
 	//
@@ -1259,7 +1261,7 @@ func (s *sender) SetPipe() {
 		if !s1.sequenceNumber.LessThan(s.SndNxt) {
 			break
 		}
-		if rackEnabled && (s1.lost || s1.xmitTime.Before(s.rtoTime)) {
+		if rackEnabled && (s1.lost || s1.rtoGen != s.rtoGen) {
 			continue
 		}
 		// With GSO each segment can be much larger than SMSS. So check the segment
@@ -1282,7 +1284,7 @@ func (s *sender) SetPipe() {
 
 			if rackEnabled {
 				// UnSACKed segments that are not marked lost and were sent
-				// at or after the last RTO are in flight.
+				// in the current RTO generation are in flight.
 				pipe++
 				continue
 			}
@@ -1840,7 +1842,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// if the time elapsed after the segments are sent is greater than the
 		// reorder window.
 		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 || s.FastRecovery.Active {
-			s.rc.recover(fastRetransmit)
+			s.rc.recover(fastRetransmit, numLost > 0)
 		}
 	}
 
@@ -1879,6 +1881,7 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 	}
 	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
 	seg.xmitCount++
+	seg.rtoGen = s.rtoGen
 	seg.lost = false
 
 	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
