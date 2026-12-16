@@ -365,9 +365,9 @@ func newWalkSACKTestContext(t *testing.T, maxPayloadSize int, sizes []int) (*fak
 	clock := faketime.NewManualClock()
 	ctx := newRACKTestContext(clock, 0 /* resolution */)
 	t.Cleanup(ctx.cleanup)
-	ctx.snd.MaxPayloadSize = maxPayloadSize
 	ctx.snd.ep.mu.Lock()
 	defer ctx.snd.ep.mu.Unlock()
+	ctx.snd.MaxPayloadSize = maxPayloadSize
 	var (
 		seq  seqnum.Value
 		segs []*segment
