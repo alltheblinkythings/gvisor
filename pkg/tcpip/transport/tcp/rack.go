@@ -116,13 +116,16 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 
 	// If the ACK is for a retransmitted packet, do not update if it is a
 	// spurious inference which is determined by below checks:
-	// 1. When Timestamping option is available, if the TSecr is less than
-	// the transmit time of the most recent retransmitted packet.
-	// 2. When RTT calculated for the packet is less than the minimum RTT
-	// for the connection.
+	// 1. When the Timestamps option has been negotiated, if the TSecr is less
+	// than the transmit time of the most recent retransmitted packet.
+	// 2. Otherwise, when RTT calculated for the packet is less than the
+	// minimum RTT for the connection.
 	// See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2, step 2.
+	//
+	// Incoming segments are parsed for timestamps even when the option was not
+	// negotiated, so check SendTSOk before trusting TSecr.
 	if seg.xmitCount > 1 {
-		if ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0 {
+		if rc.snd.ep.SendTSOk && ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0 {
 			retransmitTS := rc.snd.ep.tsVal(seg.xmitTime)
 			if seqnum.Value(ackSeg.parsedOptions.TSEcr).LessThan(seqnum.Value(retransmitTS)) {
 				return

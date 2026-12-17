@@ -375,6 +375,7 @@ func TestRACKRetransmissionTimestampWrap(t *testing.T) {
 			defer ctx.cleanup()
 			ctx.snd.ep.mu.Lock()
 			defer ctx.snd.ep.mu.Unlock()
+			ctx.snd.ep.SendTSOk = true
 
 			clock.Advance(test.retransmit)
 			seg := ctx.addSegment(1, clock.NowMonotonic())
@@ -398,40 +399,56 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 		sampleRTT     = 2 * time.Millisecond
 	)
 	tests := []struct {
-		name        string
-		withTS      bool
-		ackOffset   time.Duration
-		wantUpdated bool
-		wantRTT     time.Duration
-		wantMinRTT  time.Duration
-		wantEndSeq  seqnum.Value
+		name         string
+		negotiatedTS bool
+		withTS       bool
+		ackOffset    time.Duration
+		wantUpdated  bool
+		wantRTT      time.Duration
+		wantMinRTT   time.Duration
+		wantEndSeq   seqnum.Value
 	}{
 		{
-			name:        "timestamped_valid_echo",
-			withTS:      true,
-			ackOffset:   sampleRTT,
-			wantUpdated: true,
-			wantRTT:     sampleRTT,
-			wantMinRTT:  sampleRTT,
-			wantEndSeq:  2,
+			name:         "timestamped_valid_echo",
+			negotiatedTS: true,
+			withTS:       true,
+			ackOffset:    sampleRTT,
+			wantUpdated:  true,
+			wantRTT:      sampleRTT,
+			wantMinRTT:   sampleRTT,
+			wantEndSeq:   2,
 		},
 		{
-			name:        "timestamped_negative_rtt",
-			withTS:      true,
-			ackOffset:   -100 * time.Microsecond,
-			wantUpdated: false,
-			wantRTT:     initialMinRTT,
-			wantMinRTT:  initialMinRTT,
-			wantEndSeq:  0,
+			name:         "timestamped_negative_rtt",
+			negotiatedTS: true,
+			withTS:       true,
+			ackOffset:    -100 * time.Microsecond,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
 		},
 		{
-			name:        "without_timestamps",
-			withTS:      false,
-			ackOffset:   sampleRTT,
-			wantUpdated: false,
-			wantRTT:     initialMinRTT,
-			wantMinRTT:  initialMinRTT,
-			wantEndSeq:  0,
+			name:         "without_timestamps",
+			negotiatedTS: false,
+			withTS:       false,
+			ackOffset:    sampleRTT,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
+		},
+		{
+			// A peer can send a timestamp option that was never negotiated.
+			// Its TSecr must not bypass the minRTT check.
+			name:         "unnegotiated_timestamp",
+			negotiatedTS: false,
+			withTS:       true,
+			ackOffset:    sampleRTT,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
 		},
 	}
 	for _, tc := range tests {
@@ -442,6 +459,7 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 			ctx.snd.ep.mu.Lock()
 			defer ctx.snd.ep.mu.Unlock()
 
+			ctx.snd.ep.SendTSOk = tc.negotiatedTS
 			ctx.snd.rc.RTT = initialMinRTT
 			ctx.snd.rc.minRTT = initialMinRTT
 
@@ -460,20 +478,20 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 
 			ctx.snd.rc.update(seg, ack)
 			if got := ctx.snd.rc.RTT; got != tc.wantRTT {
-				t.Errorf("rc.update(withTS=%t) RTT = %v, want %v", tc.withTS, got, tc.wantRTT)
+				t.Errorf("rc.update() RTT = %v, want %v", got, tc.wantRTT)
 			}
 			if got := ctx.snd.rc.minRTT; got != tc.wantMinRTT {
-				t.Errorf("rc.update(withTS=%t) minRTT = %v, want %v", tc.withTS, got, tc.wantMinRTT)
+				t.Errorf("rc.update() minRTT = %v, want %v", got, tc.wantMinRTT)
 			}
 			if got := ctx.snd.rc.EndSequence; got != tc.wantEndSeq {
-				t.Errorf("rc.update(withTS=%t) EndSequence = %v, want %v", tc.withTS, got, tc.wantEndSeq)
+				t.Errorf("rc.update() EndSequence = %v, want %v", got, tc.wantEndSeq)
 			}
 			wantXmitTime := tcpip.MonotonicTime{}
 			if tc.wantUpdated {
 				wantXmitTime = retransmitTime
 			}
 			if got := ctx.snd.rc.XmitTime; got != wantXmitTime {
-				t.Errorf("rc.update(withTS=%t) XmitTime = %v, want %v", tc.withTS, got, wantXmitTime)
+				t.Errorf("rc.update() XmitTime = %v, want %v", got, wantXmitTime)
 			}
 		})
 	}
