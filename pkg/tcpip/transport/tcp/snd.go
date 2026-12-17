@@ -1418,18 +1418,21 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 		return hasDSACK
 	}
 
-	// Sort the SACK blocks in ascending order to match writeList order.
-	sackBlocks := make([]header.SACKBlock, n)
-	copy(sackBlocks, rcvdSeg.parsedOptions.SACKBlocks[idx:])
+	// Only use blocks that handleRcvdSegment would also add to the
+	// scoreboard: non-empty blocks above the cumulative ACK and within sent
+	// data.  Sort them in ascending order to match writeList order.
+	sackBlocks := make([]header.SACKBlock, 0, n)
+	for _, sb := range rcvdSeg.parsedOptions.SACKBlocks[idx:] {
+		if sb.Start.LessThan(sb.End) && rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) {
+			sackBlocks = append(sackBlocks, sb)
+		}
+	}
 	sort.Slice(sackBlocks, func(i, j int) bool {
 		return sackBlocks[i].Start.LessThan(sackBlocks[j].Start)
 	})
 
 	seg := s.writeList.Front()
 	for _, sb := range sackBlocks {
-		if sb.End.LessThanEq(sb.Start) {
-			continue
-		}
 		for seg != nil && seg.xmitCount != 0 && seg.payloadSize() != 0 && seg.sequenceNumber.LessThan(sb.End) {
 			segEnd := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
 			if sb.End.LessThan(segEnd) {

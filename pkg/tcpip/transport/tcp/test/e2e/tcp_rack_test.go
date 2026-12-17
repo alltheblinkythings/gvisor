@@ -1291,7 +1291,7 @@ func TestRACKUpdateSackedOut(t *testing.T) {
 // walkSACK processes out-of-order disjoint SACK blocks for reorder detection
 // and does not mark a multi-MSS GSO segment fully acked on a partial SACK.
 func TestRACKWalkSACKDisjointBlocksAndPartialGSO(t *testing.T) {
-	t.Run("disjoint_blocks_reorder", func(t *testing.T) {
+	t.Run("disjoint_blocks", func(t *testing.T) {
 		clock := faketime.NewManualClock()
 		states := make(chan tcp.TCPSenderState, 16)
 		probe := func(state *tcp.TCPEndpointState) {
@@ -1351,20 +1351,21 @@ func TestRACKWalkSACKDisjointBlocksAndPartialGSO(t *testing.T) {
 		if got, want := state.RACKState.FACK, highEnd; got != want {
 			t.Fatalf("initial SACK RACKState.FACK = %v, want %v", got, want)
 		}
+		firstSackedOut := state.SackedOut
 
-		// Now SACK the lower delayed segment alongside the higher block
-		// (most-recent block first per RFC 2018).
+		// Now SACK the lower segment alongside the higher block (most-recent
+		// block first per RFC 2018).  seg[4] is already SACKed, so SackedOut
+		// only grows if walkSACK also processes the lower block.  RACK may
+		// already have retransmitted seg[1], so this does not check reordering
+		// detection; TestWalkSACKProcessesAllBlocksInAscendingOrder does.
 		clock.Advance(10 * time.Millisecond)
 		c.SendAckWithSACK(seq, 0, []header.SACKBlock{
 			{Start: lowStart, End: lowEnd},
 			{Start: highStart, End: highEnd},
 		})
 		state = nextState()
-		if !state.RACKState.Reord {
-			t.Errorf("second SACK RACKState.Reord = false, want true")
-		}
-		if state.SackedOut < 1 {
-			t.Errorf("second SACK SackedOut = %d, want >= 1", state.SackedOut)
+		if state.SackedOut <= firstSackedOut {
+			t.Errorf("second SACK SackedOut = %d, want > %d", state.SackedOut, firstSackedOut)
 		}
 	})
 
@@ -1400,34 +1401,37 @@ func TestRACKWalkSACKDisjointBlocksAndPartialGSO(t *testing.T) {
 		e2e.SetStackSACKPermitted(t, c, true)
 		e2e.CreateConnectedWithSACKAndTS(c)
 
-		// Send a 2-MSS GSO segment.
+		// Send a 1-MSS segment and then a 2-MSS GSO segment, so the GSO
+		// segment starts above the cumulative ACK.
 		const gsoSize = 2 * maxPayload
-		data := make([]byte, gsoSize)
+		data := make([]byte, maxPayload+gsoSize)
 		for i := range data {
 			data[i] = byte(i + 1)
 		}
 		var r bytes.Reader
-		r.Reset(data)
-		if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
-			t.Fatalf("Write failed: %v", err)
-		}
-		v := c.GetPacketWithTimeout(2 * time.Second)
-		if v == nil {
-			t.Fatal("timed out waiting for initial GSO packet")
-		}
-		ipHdr := header.IPv4(v.AsSlice())
-		tcpHdr := header.TCP(ipHdr.Payload())
-		gotLen := len(tcpHdr.Payload())
-		v.Release()
-		if gotLen != gsoSize {
-			t.Fatalf("initial GSO packet len = %d, want %d", gotLen, gsoSize)
+		for _, w := range []struct{ off, size int }{{0, maxPayload}, {maxPayload, gsoSize}} {
+			r.Reset(data[w.off : w.off+w.size])
+			if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write(%d bytes) failed: %v", w.size, err)
+			}
+			v := c.GetPacketWithTimeout(2 * time.Second)
+			if v == nil {
+				t.Fatalf("timed out waiting for %d-byte packet", w.size)
+			}
+			ipHdr := header.IPv4(v.AsSlice())
+			tcpHdr := header.TCP(ipHdr.Payload())
+			gotLen := len(tcpHdr.Payload())
+			v.Release()
+			if gotLen != w.size {
+				t.Fatalf("packet len = %d, want %d", gotLen, w.size)
+			}
 		}
 
 		// SACK only the first MSS of the 2-MSS GSO segment.
 		clock.Advance(10 * time.Millisecond)
 		seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
-		baseSeq := c.IRS.Add(1)
-		c.SendAckWithSACK(seq, 0, []header.SACKBlock{{Start: baseSeq, End: baseSeq.Add(maxPayload)}})
+		gsoStart := c.IRS.Add(1 + maxPayload)
+		c.SendAckWithSACK(seq, 0, []header.SACKBlock{{Start: gsoStart, End: gsoStart.Add(maxPayload)}})
 		state := nextState()
 		if state.SackedOut != 0 {
 			t.Errorf("partial GSO SACK SackedOut = %d, want 0", state.SackedOut)
