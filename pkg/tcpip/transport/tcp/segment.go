@@ -83,6 +83,11 @@ type segment struct {
 	// rtoGen is the sender's rtoGen value when this segment was last sent.
 	rtoGen uint64
 
+	// tsAmbiguous is set when this segment was last sent in the same
+	// timestamp clock tick as its previous transmission, so TSecr cannot tell
+	// which of the two an ACK acknowledges.
+	tsAmbiguous bool
+
 	// acked indicates if the segment has already been SACKed.
 	acked bool
 
@@ -170,6 +175,7 @@ func (s *segment) clone() *segment {
 	t.dataMemSize = s.dataMemSize
 	t.pkt = s.pkt.Clone()
 	t.rtoGen = s.rtoGen
+	t.tsAmbiguous = s.tsAmbiguous
 	return t
 }
 

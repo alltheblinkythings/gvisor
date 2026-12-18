@@ -402,6 +402,7 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 		name         string
 		negotiatedTS bool
 		withTS       bool
+		tsAmbiguous  bool
 		ackOffset    time.Duration
 		wantUpdated  bool
 		wantRTT      time.Duration
@@ -450,6 +451,31 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 			wantMinRTT:   initialMinRTT,
 			wantEndSeq:   0,
 		},
+		{
+			// TSecr cannot tell a retransmission from an earlier
+			// transmission in the same timestamp clock tick, so the minRTT
+			// check applies.
+			name:         "timestamped_same_tick_below_min_rtt",
+			negotiatedTS: true,
+			withTS:       true,
+			tsAmbiguous:  true,
+			ackOffset:    sampleRTT,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
+		},
+		{
+			name:         "timestamped_same_tick_above_min_rtt",
+			negotiatedTS: true,
+			withTS:       true,
+			tsAmbiguous:  true,
+			ackOffset:    initialMinRTT + sampleRTT,
+			wantUpdated:  true,
+			wantRTT:      initialMinRTT + sampleRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   2,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -467,6 +493,7 @@ func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
 			retransmitTime := clock.NowMonotonic()
 			seg := ctx.addSegment(1, retransmitTime)
 			seg.xmitCount = 2
+			seg.tsAmbiguous = tc.tsAmbiguous
 
 			ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
 			defer ack.DecRef()

@@ -661,6 +661,108 @@ func TestRACKPostRTOBurstLossRecovery(t *testing.T) {
 	}
 }
 
+// TestRACKSameTickRetransmissionRTTSample tests that the ACK for a delayed
+// original transmission does not lower RACK.rtt when the retransmission was
+// sent in the same timestamp clock tick, so TSecr cannot tell them apart.
+func TestRACKSameTickRetransmissionRTTSample(t *testing.T) {
+	clock := faketime.NewManualClock()
+	states := make(chan tcp.TCPSenderState, 16)
+	probe := func(state *tcp.TCPEndpointState) {
+		select {
+		case states <- state.Sender:
+		default:
+		}
+	}
+	nextState := func() tcp.TCPSenderState {
+		t.Helper()
+		select {
+		case state := <-states:
+			return state
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ACK processing")
+			return tcp.TCPSenderState{}
+		}
+	}
+
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+		Probe:    probe,
+	})
+	defer c.Cleanup()
+
+	e2e.SetStackSACKPermitted(t, c, true)
+	e2e.CreateConnectedWithSACKAndTS(c)
+
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	peerTS := uint32(1)
+	sendAck := func(bytesReceived int, tsEcr uint32, sackBlocks []header.SACKBlock) {
+		var options [40]byte
+		offset := 0
+		offset += header.EncodeNOP(options[offset:])
+		offset += header.EncodeNOP(options[offset:])
+		peerTS++
+		offset += header.EncodeTSOption(peerTS, tsEcr, options[offset:])
+		if len(sackBlocks) > 0 {
+			offset += header.EncodeNOP(options[offset:])
+			offset += header.EncodeNOP(options[offset:])
+			offset += header.EncodeSACKBlocks(sackBlocks, options[offset:])
+		}
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1 + seqnum.Size(bytesReceived)),
+			RcvWnd:  30000,
+			TCPOpts: options[:offset],
+		})
+	}
+	receive := func() (seqnum.Value, uint32) {
+		t.Helper()
+		v := c.GetPacketWithTimeout(2 * time.Second)
+		if v == nil {
+			t.Fatal("timed out waiting for packet")
+		}
+		defer v.Release()
+		tcpHdr := header.TCP(header.IPv4(v.AsSlice()).Payload())
+		return seqnum.Value(tcpHdr.SequenceNumber()), header.ParseTCPOptions(tcpHdr.Options()).TSVal
+	}
+
+	// Send two segments in the same timestamp clock tick.
+	var r bytes.Reader
+	r.Reset(make([]byte, 2*maxPayload))
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	seg0Seq, tsVal := receive()
+	receive()
+
+	// SACK seg[1] 500us later.  This sets RACK.rtt to 500us and marks seg[0]
+	// lost, so RACK retransmits it within the same clock tick.
+	const rackRTT = 500 * time.Microsecond
+	clock.Advance(rackRTT)
+	seg1Start := c.IRS.Add(1 + maxPayload)
+	sendAck(0, tsVal, []header.SACKBlock{{Start: seg1Start, End: seg1Start.Add(maxPayload)}})
+	if got := nextState().RACKState.RTT; got != rackRTT {
+		t.Fatalf("RACKState.RTT after SACK = %v, want %v", got, rackRTT)
+	}
+	clock.Advance(200 * time.Microsecond)
+	if gotSeq, gotTSVal := receive(); gotSeq != seg0Seq || gotTSVal != tsVal {
+		t.Fatalf("retransmission (seq, TSVal) = (%v, %d), want (%v, %d)", gotSeq, gotTSVal, seg0Seq, tsVal)
+	}
+
+	// The delayed original arrives, and its cumulative ACK echoes the shared
+	// TSVal.  The sample measured from the retransmission is below the
+	// minimum RTT, so it must be ignored.
+	clock.Advance(100 * time.Microsecond)
+	sendAck(2*maxPayload, tsVal, nil)
+	if got := nextState().RACKState.RTT; got != rackRTT {
+		t.Errorf("RACKState.RTT after cumulative ACK = %v, want %v", got, rackRTT)
+	}
+}
+
 // TestNoTLPRecoveryOnDSACK tests the scenario where the sender speculates a
 // tail loss and sends a TLP. Everything is received and acked. The probe
 // segment is DSACKed. No fast recovery should be triggered in this case.

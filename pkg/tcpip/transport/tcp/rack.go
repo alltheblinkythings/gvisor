@@ -118,19 +118,30 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// spurious inference which is determined by below checks:
 	// 1. When the Timestamps option has been negotiated, if the TSecr is less
 	// than the transmit time of the most recent retransmitted packet.
-	// 2. Otherwise, when RTT calculated for the packet is less than the
-	// minimum RTT for the connection.
+	// 2. When TSecr cannot identify the transmission, because timestamps were
+	// not negotiated or the retransmission was sent in the same timestamp
+	// clock tick as the previous transmission, if the RTT calculated for the
+	// packet is less than the minimum RTT for the connection.
 	// See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2, step 2.
+	//
+	// RFC 8985 applies the second check to every retransmission, as a
+	// heuristic for when timestamps are unavailable or the RTT is below the
+	// timestamp clock granularity.  minRTT is a global minimum that never
+	// increases, so applying the check when TSecr is unambiguous would drop
+	// every retransmission sample once minRTT exceeds the path RTT, stalling
+	// recovery after an RTO.
 	//
 	// Incoming segments are parsed for timestamps even when the option was not
 	// negotiated, so check SendTSOk before trusting TSecr.
 	if seg.xmitCount > 1 {
-		if rc.snd.ep.SendTSOk && ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0 {
+		useTS := rc.snd.ep.SendTSOk && ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0
+		if useTS {
 			retransmitTS := rc.snd.ep.tsVal(seg.xmitTime)
 			if seqnum.Value(ackSeg.parsedOptions.TSEcr).LessThan(seqnum.Value(retransmitTS)) {
 				return
 			}
-		} else if rtt < rc.minRTT {
+		}
+		if (!useTS || seg.tsAmbiguous) && rtt < rc.minRTT {
 			return
 		}
 	}

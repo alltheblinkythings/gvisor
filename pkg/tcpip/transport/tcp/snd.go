@@ -1879,7 +1879,11 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 			s.ep.stack.Stats().TCP.SlowStartRetransmits.IncrementBy(packets)
 		}
 	}
-	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
+	now := s.ep.stack.Clock().NowMonotonic()
+	// An ACK's TSecr cannot tell this transmission from the previous one if
+	// both were sent in the same timestamp clock tick.
+	seg.tsAmbiguous = seg.xmitCount > 0 && s.ep.tsVal(seg.xmitTime) == s.ep.tsVal(now)
+	seg.xmitTime = now
 	seg.xmitCount++
 	seg.rtoGen = s.rtoGen
 	seg.lost = false
